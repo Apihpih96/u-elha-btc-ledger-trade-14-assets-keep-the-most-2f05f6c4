@@ -1,15 +1,17 @@
-// BTC Ledger Trading Bot v5: Slightly more aggressive trend-following
-// Based on v1 (score 1.0086) with relaxed parameters for more trades
+// BTC Ledger Trading Bot v6: Strict entry, smart exits
+// Keep v1's strict entry (6 lookback, 5/6 conviction)
+// Add trailing stop to lock profits, reduce cooldown
 
 const STEP_MS = 15 * 60_000;
-const BUY_PCT = 20;           // minimum allowed — conservative sizing
-const SELL_PCT = 100;         // full exit on signal
-const TREND_LOOKBACK = 5;     // reduced from 6
-const MIN_CONVICTION = 4;     // reduced from 5 (4/5 up-candles to buy)
+const BUY_PCT = 20;
+const SELL_PCT = 100;
+const TREND_LOOKBACK = 6;     // same as v1
+const MIN_CONVICTION = 5;     // same as v1 (5/6 up-candles)
 const COOLDOWN_STEPS = 3;     // reduced from 5
 const MIN_HOLD_STEPS = 2;     // reduced from 3
-const STOP_LOSS_BPS = 800n;   // reduced from 12% to 8%
-const TRAILING_STOP_BPS = 1000n; // 10% trailing stop (activated after profit)
+const STOP_LOSS_BPS = 1000n;  // 10% fixed stop (between v1's 12% and v5's 8%)
+const TRAILING_STOP_BPS = 1500n; // 15% trailing stop (wider)
+const TRAILING_ACTIVATION_BPS = 300n; // activate after 3% profit
 
 const HOLD = { action: 'hold' } as const;
 
@@ -21,8 +23,8 @@ interface AssetState {
   lastFillStep: number;
   cooldownUntil: number;
   holdUntil: number;
-  highestClose: bigint | null; // for trailing stop
-  trailingActive: boolean;     // trailing stop activated after 2% profit
+  highestClose: bigint | null;
+  trailingActive: boolean;
 }
 
 interface CandleLine {
@@ -93,9 +95,8 @@ function checkTrailingStop(state: AssetState, currentPrice: bigint): boolean {
 
 function updateTrailingStop(state: AssetState, currentPrice: bigint): void {
   if (!state.held || state.entryPrice === null) return;
-  // Activate trailing stop after 2% profit
   const profitBps = ((currentPrice - state.entryPrice) * 10000n) / state.entryPrice;
-  if (profitBps >= 200n) { // 2% profit
+  if (profitBps >= TRAILING_ACTIVATION_BPS) {
     state.trailingActive = true;
   }
   if (state.trailingActive) {
@@ -169,7 +170,7 @@ function decide(candle: CandleLine, currentStep: number): object {
     return HOLD;
   }
 
-  // Buy only on confirmed uptrend
+  // Buy only on strong confirmed uptrend
   if (isUptrend(state.closes)) {
     state.pending = { side: 'buy', t: candle.t };
     return { action: 'buy', pct: BUY_PCT };
