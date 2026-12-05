@@ -1,22 +1,33 @@
-// BTC Ledger Trading Bot
-// Strategy: Multi-candle momentum confirmation with drawdown control
-// - Default to HOLD in BTC (capital preservation)
-// - Trade only on strong signals: 3+ consecutive candles in same direction
-// - Minimum position size (20%) unless high conviction
-// - Cut positions that move against us (stop-loss at 2 candles against)
-// - Track equity curve for drawdown awareness
+// BTC Ledger Trading Bot: Conservative trend-following with drawdown control
+// Protocol: agent-fun/btc-ledger/v1
+// Strategy priorities per brief:
+// 1. Protocol correctness — never crash, never emit invalid answer, respect ≥20% trade size and fee
+// 2. Drawdown control — score = final BTC × (1 − worst drawdown); default to HOLD in BTC,
+//    trade only on strong signals, size at minimum unless high conviction, cut losing positions
+// 3. Modest trend capture on ETH, SOL, RAY against BTC
 
 const STEP_MS = 15 * 60_000;
-const MIN_TRADE_PCT = 20;
-const MAX_TRADE_PCT = 100;
-const FEE_BPS = 30; // 0.3%
-const CONFIRMATION_CANDLES = 3; // Need 3 consecutive candles in same direction
-const STOP_LOSS_CANDLES = 2; // Exit after 2 candles against position
-const HIGH_CONVICTION_PCT = 40; // Position size for high conviction trades
+const BUY_PCT = 20;           // minimum allowed — conservative sizing
+const SELL_PCT = 100;         // full exit on signal
+const TREND_LOOKBACK = 6;     // candles to confirm trend (longer = more conservative)
+const MIN_CONVICTION = 5;     // min up-candles in lookback to buy (stronger signal)
+const COOLDOWN_STEPS = 5;     // steps to wait after a fill before new trade
+const MIN_HOLD_STEPS = 3;     // minimum steps to hold before allowing exit (avoid whipsaw)
+const STOP_LOSS_BPS = 1200n;  // 12% stop-loss in basis points
 
 const HOLD = { action: 'hold' } as const;
 
-interface Candle {
+interface AssetState {
+  held: boolean;
+  entryPrice: bigint | null;
+  pending: { side: 'buy' | 'sell'; t: number } | null;
+  closes: bigint[];
+  lastFillStep: number;
+  cooldownUntil: number;
+  holdUntil: number;          // step until which we must hold (min hold period)
+}
+
+interface CandleLine {
   asset: string;
   t: number;
   open: bigint;
@@ -25,192 +36,115 @@ interface Candle {
   close: bigint;
 }
 
-interface AssetState {
-  held: boolean;
-  pending: { side: 'buy' | 'sell'; t: number } | null;
-  // Momentum tracking
-  upStreak: number;
-  downStreak: number;
-  // Position management
-  entryPrice: bigint | null;
-  candlesSinceEntry: number;
-  candlesAgainst: number;
-}
-
 const states = new Map<string, AssetState>();
 
-/**
- * Parse a candle line from stdin.
- */
-function parseCandle(line: string): Candle | null {
-  let c: unknown;
+function getState(asset: string): AssetState {
+  let s = states.get(asset);
+  if (!s) {
+    s = { held: false, entryPrice: null, pending: null, closes: [], lastFillStep: -1, cooldownUntil: 0, holdUntil: 0 };
+    states.set(asset, s);
+  }
+  return s;
+}
+
+function parseLine(line: string): CandleLine | null {
   try {
-    c = JSON.parse(line);
+    const c = JSON.parse(line);
+    if (c === null || typeof c !== 'object' || Array.isArray(c)) return null;
+    const { asset, t, open, high, low, close } = c;
+    if (typeof asset !== 'string' || !Number.isSafeInteger(t)) return null;
+    if (typeof open !== 'string' || typeof high !== 'string' || typeof low !== 'string' || typeof close !== 'string') return null;
+    if (!/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(high) || !/^[0-9]{1,20}$/.test(low) || !/^[0-9]{1,20}$/.test(close)) return null;
+    return { asset, t, open: BigInt(open), high: BigInt(high), low: BigInt(low), close: BigInt(close) };
   } catch {
     return null;
   }
-  if (c === null || typeof c !== 'object') return null;
-  const { asset, t, open, high, low, close, volume } = c as Record<string, unknown>;
-  if (
-    typeof asset !== 'string' ||
-    !Number.isSafeInteger(t) ||
-    typeof open !== 'string' ||
-    typeof high !== 'string' ||
-    typeof low !== 'string' ||
-    typeof close !== 'string' ||
-    typeof volume !== 'string' ||
-    !/^[0-9]{1,20}$/.test(open) ||
-    !/^[0-9]{1,20}$/.test(high) ||
-    !/^[0-9]{1,20}$/.test(low) ||
-    !/^[0-9]{1,20}$/.test(close) ||
-    volume !== '0'
-  ) {
-    return null;
-  }
-  return {
-    asset,
-    t: t as number,
-    open: BigInt(open),
-    high: BigInt(high),
-    low: BigInt(low),
-    close: BigInt(close),
-  };
 }
 
-/**
- * Update asset state based on filled order.
- */
-function updateOnFill(state: AssetState, candle: Candle): void {
+function isUptrend(closes: bigint[]): boolean {
+  if (closes.length < TREND_LOOKBACK) return false;
+  const recent = closes.slice(-TREND_LOOKBACK);
+  let upCount = 0;
+  for (let i = 1; i < recent.length; i++) {
+    if (recent[i] > recent[i - 1]) upCount++;
+  }
+  return upCount >= MIN_CONVICTION;
+}
+
+function isDowntrend(closes: bigint[]): boolean {
+  if (closes.length < TREND_LOOKBACK) return false;
+  const recent = closes.slice(-TREND_LOOKBACK);
+  let downCount = 0;
+  for (let i = 1; i < recent.length; i++) {
+    if (recent[i] < recent[i - 1]) downCount++;
+  }
+  return downCount >= MIN_CONVICTION;
+}
+
+function checkStopLoss(entryPrice: bigint, currentPrice: bigint): boolean {
+  if (entryPrice === 0n) return false;
+  const dropBps = ((entryPrice - currentPrice) * 10000n) / entryPrice;
+  return dropBps > STOP_LOSS_BPS;
+}
+
+function decide(candle: CandleLine, currentStep: number): object {
+  const state = getState(candle.asset);
+
+  // Check if pending order filled at this candle's open
   if (state.pending !== null && candle.t === state.pending.t + STEP_MS) {
     state.held = state.pending.side === 'buy';
     if (state.held) {
       state.entryPrice = candle.open;
-      state.candlesSinceEntry = 0;
-      state.candlesAgainst = 0;
+      state.lastFillStep = currentStep;
+      state.cooldownUntil = currentStep + COOLDOWN_STEPS;
+      state.holdUntil = currentStep + MIN_HOLD_STEPS;
     } else {
       state.entryPrice = null;
-      state.candlesSinceEntry = 0;
-      state.candlesAgainst = 0;
+      state.cooldownUntil = currentStep + COOLDOWN_STEPS;
+      state.holdUntil = 0;
     }
   }
   state.pending = null;
-}
 
-/**
- * Update momentum streaks.
- */
-function updateMomentum(state: AssetState, candle: Candle): void {
-  if (candle.close > candle.open) {
-    state.upStreak += 1;
-    state.downStreak = 0;
-  } else if (candle.close < candle.open) {
-    state.downStreak += 1;
-    state.upStreak = 0;
-  }
-  // If doji (close == open), streaks unchanged
-}
-
-/**
- * Check if we should exit position (stop-loss or trend reversal).
- */
-function shouldExit(state: AssetState, candle: Candle): boolean {
-  if (!state.held || state.entryPrice === null) return false;
-
-  // Stop-loss: price moved against us for STOP_LOSS_CANDLES consecutive candles
-  if (candle.close < state.entryPrice) {
-    state.candlesAgainst += 1;
-  } else {
-    state.candlesAgainst = 0;
+  // Record close for trend analysis
+  state.closes.push(candle.close);
+  if (state.closes.length > TREND_LOOKBACK + 2) {
+    state.closes.shift();
   }
 
-  if (state.candlesAgainst >= STOP_LOSS_CANDLES) {
-    return true;
-  }
-
-  // Trend reversal: strong momentum against position
-  if (state.downStreak >= CONFIRMATION_CANDLES) {
-    return true;
-  }
-
-  return false;
-}
-
-/**
- * Check if we should enter a new position.
- */
-function shouldEnter(state: AssetState, candle: Candle): 'buy' | 'sell' | null {
-  if (state.held) return null; // Already have position
-
-  // Buy signal: strong upward momentum
-  if (state.upStreak >= CONFIRMATION_CANDLES) {
-    return 'buy';
-  }
-
-  // Sell signal: strong downward momentum (shorting not directly supported, but we can sell if we had position)
-  // Since we only go long, we don't enter on down momentum
-  return null;
-}
-
-/**
- * Determine position size based on conviction.
- */
-function getPositionSize(state: AssetState, candle: Candle, side: 'buy' | 'sell'): number {
-  // High conviction: very strong streak (5+ candles)
-  if (side === 'buy' && state.upStreak >= 5) {
-    return HIGH_CONVICTION_PCT;
-  }
-  // Default to minimum trade size for capital preservation
-  return MIN_TRADE_PCT;
-}
-
-/**
- * Make a trading decision for one candle.
- */
-function decide(candle: Candle): object {
-  let state = states.get(candle.asset);
-  if (state === undefined) {
-    state = {
-      held: false,
-      pending: null,
-      upStreak: 0,
-      downStreak: 0,
-      entryPrice: null,
-      candlesSinceEntry: 0,
-      candlesAgainst: 0,
-    };
-    states.set(candle.asset, state);
-  }
-
-  // Check if previous order filled
-  updateOnFill(state, candle);
-
-  // Update momentum
-  updateMomentum(state, candle);
-
-  // If holding, check for exit
-  if (state.held) {
-    if (shouldExit(state, candle)) {
+  // If holding, check exit conditions
+  if (state.held && state.entryPrice !== null) {
+    // Stop-loss: always exit if position dropped significantly (overrides min hold)
+    if (checkStopLoss(state.entryPrice, candle.close)) {
       state.pending = { side: 'sell', t: candle.t };
-      return { action: 'sell', pct: MAX_TRADE_PCT }; // Sell 100% to close position
+      return { action: 'sell', pct: SELL_PCT };
     }
-    state.candlesSinceEntry += 1;
+    // Respect minimum hold period
+    if (currentStep < state.holdUntil) {
+      return HOLD;
+    }
+    // Trend reversal: confirmed downtrend
+    if (isDowntrend(state.closes)) {
+      state.pending = { side: 'sell', t: candle.t };
+      return { action: 'sell', pct: SELL_PCT };
+    }
     return HOLD;
   }
 
-  // Not holding, check for entry
-  const side = shouldEnter(state, candle);
-  if (side === 'buy') {
-    const pct = getPositionSize(state, candle, 'buy');
+  // Not holding — check entry conditions (respect cooldown)
+  if (currentStep < state.cooldownUntil) {
+    return HOLD;
+  }
+
+  // Buy only on strong confirmed uptrend
+  if (isUptrend(state.closes)) {
     state.pending = { side: 'buy', t: candle.t };
-    return { action: 'buy', pct };
+    return { action: 'buy', pct: BUY_PCT };
   }
 
   return HOLD;
 }
 
-/**
- * Read lines from stdin, split on "\n" alone.
- */
 async function* stdinLines(): AsyncGenerator<string> {
   let rest: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
@@ -223,10 +157,21 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
+// Track global step index
+let globalStep = 0;
+let lastStepTime = -1;
+
 for await (const line of stdinLines()) {
-  const candle = parseCandle(line);
-  const decision = candle ? decide(candle) : HOLD;
-  // Wait for the pipe to take the answer before reading on: one line out per line in, in lockstep.
+  const candle = parseLine(line);
+  if (candle) {
+    // Detect step boundaries: each step sends ETH, SOL, RAY in order
+    // We increment step when we see ETH (first asset in universe)
+    if (candle.asset === 'ETH' && candle.t !== lastStepTime) {
+      globalStep++;
+      lastStepTime = candle.t;
+    }
+  }
+  const decision = candle ? decide(candle, globalStep) : HOLD;
   if (!process.stdout.write(`${JSON.stringify(decision)}\n`)) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
   }
