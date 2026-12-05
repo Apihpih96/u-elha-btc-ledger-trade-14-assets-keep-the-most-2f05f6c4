@@ -8,34 +8,35 @@ Entry for the "BTC Ledger: Trade 14 Assets, Keep the Most BTC" competition on ma
 
 ## Strategy
 
-This bot implements an **SMA48 trend-following strategy with slope confirmation**, designed to maximize the competition score: **Final BTC × (1 − worst drawdown)**.
+This bot implements an **EMA crossover trend-following strategy with trailing stop**, designed to maximize the competition score: **Final BTC × (1 − worst drawdown)**.
 
 ### Core Principles
 
 1. **Capital Preservation First** — Defaults to holding BTC (HOLD). Only enters positions on strong, confirmed trend signals.
 2. **Drawdown Control** — The score multiplies final BTC by (1 − worst drawdown), so shallow drawdowns are paramount.
 3. **Minimum Trade Size** — Every trade uses the minimum 20% of total holdings.
-4. **Trend Confirmation** — Requires price above a rising 48-candle (12-hour) Simple Moving Average.
+4. **Trend Confirmation** — Requires EMA(3) > EMA(10) crossover with candle momentum confirmation.
 
 ### Entry Logic
 
-- Wait for 48 candles (12 hours) to establish the initial SMA48 baseline
-- Enter a 20% position when: **price > SMA48 AND SMA48 is rising** (slope > 0 over 12 candles / 3 hours)
-- One entry per asset (ETH, SOL, RAY), maximum 3 trades total
-- No re-entry after exit
+- **Trend entry**: EMA(3) crosses above EMA(10) AND current candle closes up (close > open)
+- **Pullback entry**: In established uptrend (EMA(3) > EMA(10)), candle closes down but price remains above EMA(10)
+- One entry per asset at a time, minimum position size (20%)
+- Loss cooldown: blocks new entries after 3 consecutive trailing-stop losses
 
 ### Exit Logic
 
-- **Hold to end** — No early exits, no stop-losses, no take-profits
-- Positions are liquidated automatically at the final candle with 0.3% fee
-- This avoids whipsaw losses in choppy markets
+Three independent exit triggers (any one sells 100% of position):
+1. **Trend reversal**: EMA(3) crosses below EMA(10)
+2. **Trailing stop**: Price drops 2.5% from peak since entry
+3. **Take profit**: Price rises 4% from entry price
 
 ### Fee Awareness
 
 - Every trade pays 0.3% fee (fill at next candle's open)
-- Minimum position size (20%) limits fee drag
-- Position tracking accounts for pending fills to avoid duplicate orders
-- Expected ~3 round trips = ~0.18% total fee drag on equity
+- Minimum position size (20%) limits fee drag to ~6 bps per round trip on equity
+- Pending order tracking prevents duplicate orders
+- Low expected trade frequency = minimal total fee drag
 
 ### Determinism
 

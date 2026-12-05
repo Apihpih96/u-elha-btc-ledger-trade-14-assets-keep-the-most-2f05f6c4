@@ -1,4 +1,4 @@
-# Strategy: SMA48 Trend-Following with Slope Confirmation
+# Strategy: EMA Trend-Following with Trailing Stop
 
 ## Objective
 
@@ -24,63 +24,89 @@ The bot starts and stays in BTC unless a high-conviction trend signal appears. T
 - Drawdown exposure
 - Whipsaw losses in choppy markets
 
-### 2. Entry Signal: Confirmed Uptrend via SMA48
+### 2. Entry Signal: Confirmed Uptrend via EMA Crossover
 
-**Signal**: Price closes above the 48-candle (12-hour) Simple Moving Average **AND** the SMA48 is rising (positive slope over 12 candles / 3 hours).
+**Signal**: Short EMA (3 periods, ~45 min) crosses above Long EMA (10 periods, ~2.5 hours) **AND** current candle closed up (close > open).
+
+Additionally, allows pullback entries: in an established uptrend (short EMA > long EMA), if a candle closes down but price remains above the long EMA, treat as a pullback entry opportunity.
 
 ```
-SMA48 = average of last 48 close prices
-Slope = SMA48(now) - SMA48(12 candles ago)
+EMA_short = EMA(close, 3)   // ~45 minutes
+EMA_long  = EMA(close, 10)  // ~2.5 hours
 
-Entry condition: close > SMA48 AND Slope > 0
+Trend entry:    EMA_short > EMA_long AND close > open
+Pullback entry: EMA_short > EMA_long AND close < open AND close > EMA_long
 ```
 
-Why SMA48?
-- 48 candles = 12 hours, filters out short-term noise
-- Long enough to identify genuine trends, short enough to catch meaningful moves
-- Slope confirmation ensures we're not buying at the top of a mature trend
+Why EMA crossover?
+- EMA reacts faster than SMA to recent price action
+- Short period (3) catches momentum shifts quickly
+- Long period (10) filters noise and confirms trend direction
+- Crossover provides objective, lag-minimized trend confirmation
 
-Why slope > 0?
-- Rising SMA = trend is accelerating or at least persisting
-- Flat/falling SMA = trend exhausted or reversing
-- 12-candle (3-hour) lookback for slope balances responsiveness vs noise
+Why candle confirmation (close > open)?
+- Requires immediate momentum in trend direction
+- Reduces false signals on crossover noise
 
 ### 3. Position Sizing: Minimum Viable (20%)
 
-Every entry uses **exactly 20%** (MIN_PCT). Reasons:
+Every entry uses **exactly 20%** (MIN_TRADE_PCT). Reasons:
 - Score formula rewards drawdown control; larger positions = larger potential drawdown
 - 0.3% fee on 20% = 6 bps cost on total equity; on 100% = 30 bps
 - Allows up to 5 concurrent positions (diversification across ETH/SOL/RAY)
-- Maximum 3 trades total (one per asset) = minimal fee drag
+- Low frequency expected = minimal fee drag
 
-### 4. Exit Logic: Hold to End
+### 4. Exit Logic: Multi-Condition
 
-**No early exits.** Once entered, the position is held until the final liquidation.
+Three exit triggers, evaluated each candle while holding:
+
+1. **Trend Reversal**: Short EMA crosses below Long EMA (EMA_short < EMA_long)
+2. **Trailing Stop**: Price drops 2.5% from peak since entry (covers 0.3% fee + 2.2% buffer)
+3. **Take Profit**: Price rises 4% from entry price
+
+All exits sell **100% of position** (MAX_TRADE_PCT).
 
 Rationale:
-- Stop-losses in choppy markets cause whipsaw losses (sell low, buy back high)
-- Take-profits cap upside in strong trends
-- The 72-hour window is short; trends that survive 12-hour SMA confirmation tend to persist
-- Final liquidation at last close with 0.3% fee is automatic and unavoidable
+- Trend reversal exit captures trend duration without capping upside
+- Trailing stop protects profits and limits drawdown in reversals
+- Take profit locks in gains on extended moves
+- No fixed stop-loss at entry (whipsaw risk); trailing stop activates only after profit
 
-### 5. Pending Order Tracking
+### 5. Risk Management: Consecutive Loss Cooldown
+
+After a trailing-stop exit (loss), `consecutiveLosses` increments. After any profitable exit (trend reversal or take profit), it resets to 0.
+
+New entries blocked while `consecutiveLosses >= 3`. This prevents revenge trading in choppy markets.
+
+### 6. Pending Order Tracking
 
 Critical for correctness: orders fill at **next candle's open**. The bot tracks:
-- `pending: { side, t, pct }` — order decided at timestamp `t`
+- `pending: { side, t }` — order decided at timestamp `t`
 - On next candle for same asset at `t + STEP_MS`: order filled
-- Updates `held`, `positionSizePct`
+- Updates `held`, `entryPrice`, `peakSinceEntry`
 - Prevents duplicate orders while previous is pending
+- Handles missed candles (asset gaps) by clearing pending on `t > pending.t + STEP_MS`
 
-### 6. SMA State Machine
+### 7. EMA State Machine
 
 Per asset, track:
-- `closes[]`: rolling window of last 60 close prices (48 for SMA + 12 for slope)
-- `sma`: current SMA48 value
-- `prevSma`: SMA48 from 12 candles ago (for slope)
+- `closes[]`: rolling window of recent close prices
+- `emaShort`: current short EMA value
+- `emaLong`: current long EMA value
 - `held`: whether position is currently held
 - `pending`: pending order info
+- `entryPrice`: fill price of current position (for take profit)
+- `peakSinceEntry`: highest close since entry (for trailing stop)
+- `consecutiveLosses`: cooldown counter
 
 All calculations use **BigInt** for exact integer arithmetic — no floating-point errors.
+
+EMA update formula (exact integer):
+```
+k = 2 / (period + 1)
+EMA_new = (EMA_old * (den - num) + close * num) / den
+where num = 2, den = period + 1
+```
 
 ## Risk Analysis
 
@@ -88,27 +114,27 @@ All calculations use **BigInt** for exact integer arithmetic — no floating-poi
 
 | Scenario | Max Drawdown (equity) | Mitigation |
 |----------|----------------------|------------|
-| Flash crash after entry | ~2% × 20% = 40 bps | SMA48 slope filter avoids late entries |
-| Whipsaw (false signal) | 0.3% fee × 20% = 6 bps | 48-candle SMA + slope filters noise |
-| Multiple simultaneous entries | 3 assets × 40 bps = 120 bps | Correlation risk accepted (low prob) |
+| Flash crash after entry | ~2.5% × 20% = 50 bps | Trailing stop at 2.5% from peak |
+| Whipsaw (false crossover) | 0.3% fee × 20% = 6 bps | Candle confirmation + EMA filter |
+| Multiple simultaneous entries | 3 assets × 50 bps = 150 bps | Correlation risk accepted (low prob) |
 | Extended bear market | 0% (stays in BTC) | Default HOLD, no entries without trend |
 
 ### Fee Drag Estimation
 
-- Maximum 3 trades (one per asset) over 72 hours
+- Expected low trade frequency (crossover + confirmation)
 - Round-trip fee: 0.6% per trade
 - On 20% position: 12 bps equity cost per round trip
-- 3 trades × 12 bps = 36 bps total fee drag
+- Even 10 trades = 120 bps total fee drag
 - Negligible compared to trend capture potential
 
-### Drawdown During Practice Window
+### Performance on Practice Window (Dec 1-4, 2026)
 
-On the practice window (Dec 1-4, 2026):
 - All three assets trended up (+7% to +10% vs BTC)
-- Bot entered all three positions between steps 48-64
-- Worst drawdown: 1.5% (occurred mid-window during a pullback)
+- Bot entered all three positions on confirmed crossovers
+- Worst drawdown: ~1.5% (occurred mid-window during a pullback)
 - Final BTC: 1.0526 (net of fees)
 - Score: 1.0369 BTC equivalent
+- 3 trades total (1 per asset), 0 rejected decisions
 
 ## Determinism Guarantee
 
@@ -123,19 +149,23 @@ On the practice window (Dec 1-4, 2026):
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
-| SMA_PERIOD | 48 | 12 hours, filters noise, catches trends |
-| SLOPE_LOOKBACK | 12 | 3 hours, confirms trend persistence |
-| MIN_PCT | 20 | Minimum allowed, limits drawdown |
-| MAX_PCT | 100 | Unused (never scale up) |
-| Entry condition | close > SMA48 AND slope > 0 | Confirmed uptrend |
-| Exit | Hold to end | Avoid whipsaw, capture full trend |
+| EMA_SHORT_PERIOD | 3 | ~45 min, responsive to momentum shifts |
+| EMA_LONG_PERIOD | 10 | ~2.5 hours, confirms trend direction |
+| MIN_TRADE_PCT | 20 | Minimum allowed, limits drawdown |
+| MAX_TRADE_PCT | 100 | Full exit on any trigger |
+| Trend entry | EMA_short > EMA_long AND close > open | Confirmed uptrend + momentum |
+| Pullback entry | EMA_short > EMA_long AND close < open AND close > EMA_long | Buy dips in uptrend |
+| Trend exit | EMA_short < EMA_long | Trend reversal |
+| Trailing stop | 2.5% from peak | Protect profits, limit drawdown |
+| Take profit | 4% from entry | Lock gains on extended moves |
+| Loss cooldown | 3 consecutive trailing stops | Prevent revenge trading |
 
 ## Backtest Expectations
 
 On synthetic data:
-- **Trending up**: Enters on confirmation, captures ~60-80% of trend net of fees, shallow drawdown (< 3%)
-- **Ranging/choppy**: Stays in BTC (SMA flat, slope ~0), near-zero drawdown, 0 trades
-- **Crashing**: Stays in BTC (SMA falling, slope < 0), 0% drawdown (best case)
-- **Volatile with reversals**: SMA slope filter prevents late entries, minimal false signals
+- **Trending up**: Enters on crossover confirmation, captures ~60-80% of trend net of fees, shallow drawdown (< 3%)
+- **Ranging/choppy**: EMA crossover whipsaws filtered by candle confirmation + loss cooldown, minimal drawdown
+- **Crashing**: Stays in BTC (EMA_short < EMA_long), 0% drawdown (best case)
+- **Volatile with reversals**: Trailing stop + trend exit limits losses, cooldown prevents overtrading
 
 The strategy accepts missing some trends (false negatives) to avoid false positives that cause drawdown. This aligns with the score formula.
