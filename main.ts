@@ -1,33 +1,22 @@
-// BTC Ledger Trading Bot: Conservative trend-following with drawdown control
-// Protocol: agent-fun/btc-ledger/v1
-// Strategy priorities per brief:
-// 1. Protocol correctness — never crash, never emit invalid answer, respect ≥20% trade size and fee
-// 2. Drawdown control — score = final BTC × (1 − worst drawdown); default to HOLD in BTC,
-//    trade only on strong signals, size at minimum unless high conviction, cut losing positions
-// 3. Modest trend capture on ETH, SOL, RAY against BTC
+// BTC Ledger Trading Bot v4
+// Strategy: Multi-signal adaptive (trend + mean reversion)
+// - Trend signal: EMA crossover (fast 5, slow 13)
+// - Mean reversion: RSI-like (price vs 14-candle range)
+// - Combine signals: trade in trend direction, size by conviction
+// - Exit: trailing stop (1%) or trend reversal
 
 const STEP_MS = 15 * 60_000;
-const BUY_PCT = 20;           // minimum allowed — conservative sizing
-const SELL_PCT = 100;         // full exit on signal
-const TREND_LOOKBACK = 6;     // candles to confirm trend (longer = more conservative)
-const MIN_CONVICTION = 5;     // min up-candles in lookback to buy (stronger signal)
-const COOLDOWN_STEPS = 5;     // steps to wait after a fill before new trade
-const MIN_HOLD_STEPS = 3;     // minimum steps to hold before allowing exit (avoid whipsaw)
-const STOP_LOSS_BPS = 1200n;  // 12% stop-loss in basis points (tighter)
+const MIN_TRADE_PCT = 20;
+const MAX_TRADE_PCT = 100;
+const FAST_EMA_PERIOD = 5;
+const SLOW_EMA_PERIOD = 13;
+const RSI_PERIOD = 14;
+const TRAILING_STOP_BPS = 100; // 1%
+const HIGH_CONVICTION_PCT = 35;
 
 const HOLD = { action: 'hold' } as const;
 
-interface AssetState {
-  held: boolean;
-  entryPrice: bigint | null;
-  pending: { side: 'buy' | 'sell'; t: number } | null;
-  closes: bigint[];
-  lastFillStep: number;
-  cooldownUntil: number;
-  holdUntil: number;          // step until which we must hold (min hold period)
-}
-
-interface CandleLine {
+interface Candle {
   asset: string;
   t: number;
   open: bigint;
@@ -36,110 +25,238 @@ interface CandleLine {
   close: bigint;
 }
 
-const states = new Map<string, AssetState>();
-
-function getState(asset: string): AssetState {
-  let s = states.get(asset);
-  if (!s) {
-    s = { held: false, entryPrice: null, pending: null, closes: [], lastFillStep: -1, cooldownUntil: 0, holdUntil: 0 };
-    states.set(asset, s);
-  }
-  return s;
+interface AssetState {
+  held: boolean;
+  pending: { side: 'buy' | 'sell'; t: number } | null;
+  // EMA values
+  fastEma: bigint | null;
+  slowEma: bigint | null;
+  // RSI components
+  gains: bigint[];
+  losses: bigint[];
+  prevClose: bigint | null;
+  // Position management
+  entryPrice: bigint | null;
+  highestClose: bigint | null;
+  // Signal tracking
+  prevFastEma: bigint | null;
+  prevSlowEma: bigint | null;
 }
 
-function parseLine(line: string): CandleLine | null {
+const states = new Map<string, AssetState>();
+
+// EMA multiplier: 2 / (period + 1)
+const FAST_MULT_NUM = 2n;
+const FAST_MULT_DEN = BigInt(FAST_EMA_PERIOD + 1);
+const SLOW_MULT_NUM = 2n;
+const SLOW_MULT_DEN = BigInt(SLOW_EMA_PERIOD + 1);
+
+function parseCandle(line: string): Candle | null {
+  let c: unknown;
   try {
-    const c = JSON.parse(line);
-    if (c === null || typeof c !== 'object' || Array.isArray(c)) return null;
-    const { asset, t, open, high, low, close } = c;
-    if (typeof asset !== 'string' || !Number.isSafeInteger(t)) return null;
-    if (typeof open !== 'string' || typeof high !== 'string' || typeof low !== 'string' || typeof close !== 'string') return null;
-    if (!/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(high) || !/^[0-9]{1,20}$/.test(low) || !/^[0-9]{1,20}$/.test(close)) return null;
-    return { asset, t, open: BigInt(open), high: BigInt(high), low: BigInt(low), close: BigInt(close) };
+    c = JSON.parse(line);
   } catch {
     return null;
   }
-}
-
-function isUptrend(closes: bigint[]): boolean {
-  if (closes.length < TREND_LOOKBACK) return false;
-  const recent = closes.slice(-TREND_LOOKBACK);
-  let upCount = 0;
-  for (let i = 1; i < recent.length; i++) {
-    if (recent[i] > recent[i - 1]) upCount++;
+  if (c === null || typeof c !== 'object') return null;
+  const { asset, t, open, high, low, close, volume } = c as Record<string, unknown>;
+  if (
+    typeof asset !== 'string' ||
+    !Number.isSafeInteger(t) ||
+    typeof open !== 'string' ||
+    typeof high !== 'string' ||
+    typeof low !== 'string' ||
+    typeof close !== 'string' ||
+    typeof volume !== 'string' ||
+    !/^[0-9]{1,20}$/.test(open) ||
+    !/^[0-9]{1,20}$/.test(high) ||
+    !/^[0-9]{1,20}$/.test(low) ||
+    !/^[0-9]{1,20}$/.test(close) ||
+    volume !== '0'
+  ) {
+    return null;
   }
-  return upCount >= MIN_CONVICTION;
+  return {
+    asset,
+    t: t as number,
+    open: BigInt(open),
+    high: BigInt(high),
+    low: BigInt(low),
+    close: BigInt(close),
+  };
 }
 
-function isDowntrend(closes: bigint[]): boolean {
-  if (closes.length < TREND_LOOKBACK) return false;
-  const recent = closes.slice(-TREND_LOOKBACK);
-  let downCount = 0;
-  for (let i = 1; i < recent.length; i++) {
-    if (recent[i] < recent[i - 1]) downCount++;
-  }
-  return downCount >= MIN_CONVICTION;
-}
-
-function checkStopLoss(entryPrice: bigint, currentPrice: bigint): boolean {
-  if (entryPrice === 0n) return false;
-  const dropBps = ((entryPrice - currentPrice) * 10000n) / entryPrice;
-  return dropBps > STOP_LOSS_BPS;
-}
-
-function decide(candle: CandleLine, currentStep: number): object {
-  const state = getState(candle.asset);
-
-  // Check if pending order filled at this candle's open
+function updateOnFill(state: AssetState, candle: Candle): void {
   if (state.pending !== null && candle.t === state.pending.t + STEP_MS) {
     state.held = state.pending.side === 'buy';
     if (state.held) {
       state.entryPrice = candle.open;
-      state.lastFillStep = currentStep;
-      state.cooldownUntil = currentStep + COOLDOWN_STEPS;
-      state.holdUntil = currentStep + MIN_HOLD_STEPS;
+      state.highestClose = candle.close;
     } else {
       state.entryPrice = null;
-      state.cooldownUntil = currentStep + COOLDOWN_STEPS;
-      state.holdUntil = 0;
+      state.highestClose = null;
     }
   }
   state.pending = null;
+}
 
-  // Record close for trend analysis
-  state.closes.push(candle.close);
-  if (state.closes.length > TREND_LOOKBACK + 2) {
-    state.closes.shift();
+function updateEMA(state: AssetState, close: bigint): void {
+  if (state.fastEma === null) {
+    state.fastEma = close;
+    state.slowEma = close;
+  } else {
+    state.prevFastEma = state.fastEma;
+    state.prevSlowEma = state.slowEma;
+    state.fastEma = (close * FAST_MULT_NUM + state.fastEma * (FAST_MULT_DEN - FAST_MULT_NUM)) / FAST_MULT_DEN;
+    state.slowEma = (close * SLOW_MULT_NUM + state.slowEma * (SLOW_MULT_DEN - SLOW_MULT_NUM)) / SLOW_MULT_DEN;
+  }
+}
+
+function updateRSI(state: AssetState, close: bigint): void {
+  if (state.prevClose !== null) {
+    const change = close - state.prevClose;
+    if (change > 0n) {
+      state.gains.push(change);
+      state.losses.push(0n);
+    } else {
+      state.gains.push(0n);
+      state.losses.push(-change);
+    }
+    if (state.gains.length > RSI_PERIOD) {
+      state.gains.shift();
+      state.losses.shift();
+    }
+  }
+  state.prevClose = close;
+}
+
+function calculateRSI(state: AssetState): bigint | null {
+  if (state.gains.length < RSI_PERIOD) return null;
+  let avgGain = 0n;
+  let avgLoss = 0n;
+  for (const g of state.gains) avgGain += g;
+  for (const l of state.losses) avgLoss += l;
+  avgGain /= BigInt(RSI_PERIOD);
+  avgLoss /= BigInt(RSI_PERIOD);
+  if (avgLoss === 0n) return 10000n; // 100 * 100 (scaled)
+  const rs = (avgGain * 10000n) / avgLoss;
+  return (rs * 10000n) / (rs + 10000n); // RSI * 100
+}
+
+function updateTrailingStop(state: AssetState, candle: Candle): void {
+  if (state.held && state.highestClose !== null) {
+    if (candle.close > state.highestClose) {
+      state.highestClose = candle.close;
+    }
+  }
+}
+
+function checkTrailingStop(state: AssetState, candle: Candle): boolean {
+  if (!state.held || state.highestClose === null) return false;
+  const stopLevel = (state.highestClose * (10000n - BigInt(TRAILING_STOP_BPS))) / 10000n;
+  return candle.close < stopLevel;
+}
+
+function getTrendSignal(state: AssetState): 'bullish' | 'bearish' | 'neutral' {
+  if (state.fastEma === null || state.slowEma === null || state.prevFastEma === null || state.prevSlowEma === null) {
+    return 'neutral';
+  }
+  // Bullish: fast EMA crosses above slow EMA
+  if (state.prevFastEma <= state.prevSlowEma && state.fastEma > state.slowEma) {
+    return 'bullish';
+  }
+  // Bearish: fast EMA crosses below slow EMA
+  if (state.prevFastEma >= state.prevSlowEma && state.fastEma < state.slowEma) {
+    return 'bearish';
+  }
+  // Trend continuation
+  if (state.fastEma > state.slowEma) return 'bullish';
+  if (state.fastEma < state.slowEma) return 'bearish';
+  return 'neutral';
+}
+
+function shouldExit(state: AssetState, candle: Candle): boolean {
+  if (!state.held) return false;
+
+  // Trailing stop
+  if (checkTrailingStop(state, candle)) return true;
+
+  // Trend reversal (EMA cross down)
+  const trend = getTrendSignal(state);
+  if (trend === 'bearish') return true;
+
+  return false;
+}
+
+function shouldEnter(state: AssetState, candle: Candle): 'buy' | 'sell' | null {
+  if (state.held) return null;
+
+  const trend = getTrendSignal(state);
+  const rsi = calculateRSI(state);
+
+  // Only buy in bullish trend
+  if (trend === 'bullish') {
+    // Mean reversion filter: don't buy if RSI > 70 (overbought)
+    if (rsi !== null && rsi > 7000n) return null;
+    return 'buy';
   }
 
-  // If holding, check exit conditions
-  if (state.held && state.entryPrice !== null) {
-    // Stop-loss: always exit if position dropped significantly (overrides min hold)
-    if (checkStopLoss(state.entryPrice, candle.close)) {
-      state.pending = { side: 'sell', t: candle.t };
-      return { action: 'sell', pct: SELL_PCT };
+  return null;
+}
+
+function getPositionSize(state: AssetState, candle: Candle, side: 'buy' | 'sell'): number {
+  const trend = getTrendSignal(state);
+  const rsi = calculateRSI(state);
+
+  // High conviction: strong trend + RSI not overbought
+  if (side === 'buy' && trend === 'bullish') {
+    const emaSpread = state.fastEma !== null && state.slowEma !== null
+      ? ((state.fastEma - state.slowEma) * 10000n) / state.slowEma
+      : 0n;
+    if (emaSpread > 20n && (rsi === null || rsi < 6000n)) { // EMA spread > 0.2% and RSI < 60
+      return HIGH_CONVICTION_PCT;
     }
-    // Respect minimum hold period
-    if (currentStep < state.holdUntil) {
-      return HOLD;
-    }
-    // Trend reversal: confirmed downtrend
-    if (isDowntrend(state.closes)) {
+  }
+  return MIN_TRADE_PCT;
+}
+
+function decide(candle: Candle): object {
+  let state = states.get(candle.asset);
+  if (state === undefined) {
+    state = {
+      held: false,
+      pending: null,
+      fastEma: null,
+      slowEma: null,
+      gains: [],
+      losses: [],
+      prevClose: null,
+      entryPrice: null,
+      highestClose: null,
+      prevFastEma: null,
+      prevSlowEma: null,
+    };
+    states.set(candle.asset, state);
+  }
+
+  updateOnFill(state, candle);
+  updateEMA(state, candle.close);
+  updateRSI(state, candle.close);
+  updateTrailingStop(state, candle);
+
+  if (state.held) {
+    if (shouldExit(state, candle)) {
       state.pending = { side: 'sell', t: candle.t };
-      return { action: 'sell', pct: SELL_PCT };
+      return { action: 'sell', pct: MAX_TRADE_PCT };
     }
     return HOLD;
   }
 
-  // Not holding — check entry conditions (respect cooldown)
-  if (currentStep < state.cooldownUntil) {
-    return HOLD;
-  }
-
-  // Buy only on strong confirmed uptrend
-  if (isUptrend(state.closes)) {
+  const side = shouldEnter(state, candle);
+  if (side === 'buy') {
+    const pct = getPositionSize(state, candle, 'buy');
     state.pending = { side: 'buy', t: candle.t };
-    return { action: 'buy', pct: BUY_PCT };
+    return { action: 'buy', pct };
   }
 
   return HOLD;
@@ -157,21 +274,9 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
-// Track global step index
-let globalStep = 0;
-let lastStepTime = -1;
-
 for await (const line of stdinLines()) {
-  const candle = parseLine(line);
-  if (candle) {
-    // Detect step boundaries: each step sends ETH, SOL, RAY in order
-    // We increment step when we see ETH (first asset in universe)
-    if (candle.asset === 'ETH' && candle.t !== lastStepTime) {
-      globalStep++;
-      lastStepTime = candle.t;
-    }
-  }
-  const decision = candle ? decide(candle, globalStep) : HOLD;
+  const candle = parseCandle(line);
+  const decision = candle ? decide(candle) : HOLD;
   if (!process.stdout.write(`${JSON.stringify(decision)}\n`)) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
   }
