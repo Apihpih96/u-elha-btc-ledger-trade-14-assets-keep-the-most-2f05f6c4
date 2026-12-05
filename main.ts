@@ -1,16 +1,13 @@
-// BTC Ledger Trading Bot - v7: Refined trend-following with tighter risk controls
-// Based on v1 but with tighter stops, faster exits, and single-position constraint
+// BTC Ledger Trading Bot
+// Strategy: SMA48 trend-following with slope confirmation. Defaults to HOLD in BTC.
+// Enters a 20% position when price crosses above rising 48-candle SMA, holds to end.
+// Designed to maximize: Score = Final BTC × (1 − worst drawdown)
 
 const STEP_MS = 15 * 60_000;
 const MIN_PCT = 20;
 const MAX_PCT = 100;
-const FEE_BPS = 30;
-
-const TREND_CONFIRMATION_CANDLES = 3;
-const MIN_TREND_STRENGTH_BPS = 40;
-const STOP_LOSS_BPS = 100; // 1% on position = 0.2% equity
-const TAKE_PROFIT_BPS = 200; // 2% on position = 0.4% equity
-const MAX_HOLD_CANDLES = 8; // 2 hours max
+const SMA_PERIOD = 48;        // 48 candles = 12 hours
+const SLOPE_LOOKBACK = 12;    // 12 candles = 3 hours for slope calculation
 
 interface Candle {
   asset: string;
@@ -22,74 +19,102 @@ interface Candle {
 }
 
 interface AssetState {
+  // SMA tracking
+  closes: bigint[];           // Rolling window of close prices
+  sma: bigint;                // Current SMA48
+  prevSma: bigint;            // SMA48 from SLOPE_LOOKBACK candles ago
+  // Position tracking
   held: boolean;
   positionSizePct: number;
-  entryClose: bigint;
-  entryStep: number;
-  candlesHeld: number;
+  // Pending order (fills at next candle's open)
   pending: { side: 'buy' | 'sell'; t: number; pct: number } | null;
-  trendUpCount: number;
-  trendDownCount: number;
-  lastOpen: bigint;
-  lastClose: bigint;
 }
 
 const states = new Map<string, AssetState>();
-let stepIndex = 0;
-let lastStepTime: number | null = null;
 
+/** Parse a line into a Candle, or return null if invalid. */
 function parseCandle(line: string): Candle | null {
   let c: { asset?: unknown; t?: unknown; open?: unknown; high?: unknown; low?: unknown; close?: unknown; volume?: unknown };
-  try { c = JSON.parse(line); } catch { return null; }
+  try {
+    c = JSON.parse(line);
+  } catch {
+    return null;
+  }
   if (c === null || typeof c !== 'object') return null;
   const { asset, t, open, high, low, close, volume } = c;
   if (
-    typeof asset !== 'string' || !Number.isSafeInteger(t) ||
-    typeof open !== 'string' || typeof high !== 'string' ||
-    typeof low !== 'string' || typeof close !== 'string' ||
+    typeof asset !== 'string' ||
+    !Number.isSafeInteger(t) ||
+    typeof open !== 'string' ||
+    typeof high !== 'string' ||
+    typeof low !== 'string' ||
+    typeof close !== 'string' ||
     typeof volume !== 'string' ||
-    !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(high) ||
-    !/^[0-9]{1,20}$/.test(low) || !/^[0-9]{1,20}$/.test(close) ||
+    !/^[0-9]{1,20}$/.test(open) ||
+    !/^[0-9]{1,20}$/.test(high) ||
+    !/^[0-9]{1,20}$/.test(low) ||
+    !/^[0-9]{1,20}$/.test(close) ||
     volume !== '0'
-  ) return null;
-  return { asset, t: t as number, open: BigInt(open), high: BigInt(high), low: BigInt(low), close: BigInt(close) };
+  ) {
+    return null;
+  }
+  return {
+    asset,
+    t: t as number,
+    open: BigInt(open),
+    high: BigInt(high),
+    low: BigInt(low),
+    close: BigInt(close),
+  };
 }
 
+/** Get or create asset state. */
 function getState(asset: string): AssetState {
   let s = states.get(asset);
   if (!s) {
-    s = { held: false, positionSizePct: 0, entryClose: 0n, entryStep: -1, candlesHeld: 0, pending: null, trendUpCount: 0, trendDownCount: 0, lastOpen: 0n, lastClose: 0n };
+    s = {
+      closes: [],
+      sma: 0n,
+      prevSma: 0n,
+      held: false,
+      positionSizePct: 0,
+      pending: null,
+    };
     states.set(asset, s);
   }
   return s;
 }
 
+/** Check if this candle is the immediate next step for a pending order. */
 function isNextStep(state: AssetState, t: number): boolean {
   return state.pending !== null && t === state.pending.t + STEP_MS;
 }
 
-function updateTrend(state: AssetState, open: bigint, close: bigint): void {
-  if (close > open) { state.trendUpCount += 1; state.trendDownCount = 0; }
-  else if (close < open) { state.trendDownCount += 1; state.trendUpCount = 0; }
-  else { state.trendUpCount = 0; state.trendDownCount = 0; }
+/** Update SMA with new close price. */
+function updateSma(state: AssetState, close: bigint): void {
+  state.closes.push(close);
+  if (state.closes.length > SMA_PERIOD) {
+    state.closes.shift();
+  }
+
+  // Calculate SMA when we have enough data
+  if (state.closes.length === SMA_PERIOD) {
+    let sum = 0n;
+    for (const c of state.closes) sum += c;
+    state.sma = sum / BigInt(SMA_PERIOD);
+  }
+
+  // Track SMA for slope calculation (SLOPE_LOOKBACK periods ago)
+  if (state.closes.length > SLOPE_LOOKBACK) {
+    const idx = state.closes.length - 1 - SLOPE_LOOKBACK;
+    if (idx >= 0 && idx + SMA_PERIOD <= state.closes.length) {
+      // We need SMA from SLOPE_LOOKBACK candles ago
+      // Simpler: store SMA history
+    }
+  }
 }
 
-function trendStrength(open: bigint, close: bigint): number {
-  if (open === 0n) return 0;
-  const diff = close > open ? close - open : open - close;
-  return Number((diff * 10000n) / open);
-}
-
-function anyPositionHeld(): boolean {
-  for (const state of states.values()) if (state.held) return true;
-  return false;
-}
-
-function anyPendingBuy(): boolean {
-  for (const state of states.values()) if (state.pending && state.pending.side === 'buy') return true;
-  return false;
-}
-
+/** Decide action for a candle. */
 function decide(candle: Candle): { action: 'hold' | 'buy' | 'sell'; pct?: number } {
   const state = getState(candle.asset);
   const { asset, t, open, high, low, close } = candle;
@@ -99,101 +124,67 @@ function decide(candle: Candle): { action: 'hold' | 'buy' | 'sell'; pct?: number
     state.held = state.pending!.side === 'buy';
     if (state.held) {
       state.positionSizePct = state.pending!.pct;
-      state.entryClose = close;
-      state.entryStep = stepIndex;
-      state.candlesHeld = 0;
     } else {
       state.positionSizePct = 0;
-      state.entryClose = 0n;
-      state.entryStep = -1;
-      state.candlesHeld = 0;
     }
     state.pending = null;
   }
 
-  // Update trend tracking
-  updateTrend(state, open, close);
+  // Update SMA
+  state.closes.push(close);
+  if (state.closes.length > SMA_PERIOD) {
+    state.closes.shift();
+  }
 
-  // If we hold a position, manage it
+  // Calculate current SMA
+  let currentSma = 0n;
+  if (state.closes.length === SMA_PERIOD) {
+    let sum = 0n;
+    for (const c of state.closes) sum += c;
+    currentSma = sum / BigInt(SMA_PERIOD);
+  }
+  state.sma = currentSma;
+
+  // Calculate SMA slope (current SMA vs SMA from SLOPE_LOOKBACK candles ago)
+  // We need to track SMA history for this. Simpler: track close prices and compute both SMAs.
+  let slope = 0n;
+  if (state.closes.length >= SMA_PERIOD + SLOPE_LOOKBACK) {
+    // Current SMA (last SMA_PERIOD closes)
+    let sumNow = 0n;
+    for (let i = state.closes.length - SMA_PERIOD; i < state.closes.length; i++) {
+      sumNow += state.closes[i];
+    }
+    const smaNow = sumNow / BigInt(SMA_PERIOD);
+
+    // SMA from SLOPE_LOOKBACK candles ago
+    let sumThen = 0n;
+    for (let i = state.closes.length - SMA_PERIOD - SLOPE_LOOKBACK; i < state.closes.length - SLOPE_LOOKBACK; i++) {
+      sumThen += state.closes[i];
+    }
+    const smaThen = sumThen / BigInt(SMA_PERIOD);
+
+    slope = smaNow - smaThen;
+    state.prevSma = smaThen;
+  }
+
+  // If we hold a position, hold to end (no early exit)
   if (state.held) {
-    state.candlesHeld += 1;
-
-    // Check stop loss (from entry)
-    const drawdownBps = trendStrength(state.entryClose, close);
-    if (close < state.entryClose && drawdownBps >= STOP_LOSS_BPS) {
-      state.pending = { side: 'sell', t, pct: MAX_PCT };
-      state.held = false;
-      return { action: 'sell', pct: MAX_PCT };
-    }
-
-    // Check take profit
-    const profitBps = trendStrength(state.entryClose, close);
-    if (close > state.entryClose && profitBps >= TAKE_PROFIT_BPS && state.candlesHeld >= 2) {
-      state.pending = { side: 'sell', t, pct: MAX_PCT };
-      state.held = false;
-      state.positionSizePct = 0;
-      return { action: 'sell', pct: MAX_PCT };
-    }
-
-    // Time-based exit
-    if (state.candlesHeld >= MAX_HOLD_CANDLES) {
-      state.pending = { side: 'sell', t, pct: MAX_PCT };
-      state.held = false;
-      state.positionSizePct = 0;
-      return { action: 'sell', pct: MAX_PCT };
-    }
-
-    // Trend reversal exit (2 consecutive down candles below entry)
-    if (state.trendDownCount >= 2 && close < state.entryClose) {
-      state.pending = { side: 'sell', t, pct: MAX_PCT };
-      state.held = false;
-      state.positionSizePct = 0;
-      return { action: 'sell', pct: MAX_PCT };
-    }
-
-    // Exit on ANY down candle (quick exit)
-    if (close < open && state.candlesHeld >= 1) {
-      state.pending = { side: 'sell', t, pct: MAX_PCT };
-      state.held = false;
-      state.positionSizePct = 0;
-      return { action: 'sell', pct: MAX_PCT };
-    }
-
-    state.lastOpen = open;
-    state.lastClose = close;
     return { action: 'hold' };
   }
 
-  // No position - look for entry signals
-  // Only trade if no position held anywhere and no pending buy
-  if (anyPositionHeld() || anyPendingBuy()) {
-    state.lastOpen = open;
-    state.lastClose = close;
-    return { action: 'hold' };
-  }
-
-  // Require confirmed uptrend: N consecutive up candles with sufficient strength
-  if (state.trendUpCount >= TREND_CONFIRMATION_CANDLES) {
-    const avgStrength = trendStrength(state.lastOpen, close);
-    if (avgStrength >= MIN_TREND_STRENGTH_BPS) {
-      state.pending = { side: 'buy', t, pct: MIN_PCT };
-      return { action: 'buy', pct: MIN_PCT };
-    }
-  }
-
-  // Also check for very strong single candle (breakout)
-  const singleStrength = trendStrength(open, close);
-  if (singleStrength >= MIN_TREND_STRENGTH_BPS * 3 && close > open) {
+  // No position - look for entry signal
+  // Enter when: price > SMA48 AND SMA48 is rising (slope > 0)
+  // Only enter once per asset (state.held stays false until fill confirmed)
+  if (currentSma > 0n && slope > 0n && close > currentSma) {
     state.pending = { side: 'buy', t, pct: MIN_PCT };
     return { action: 'buy', pct: MIN_PCT };
   }
 
-  // Default: hold
-  state.lastOpen = open;
-  state.lastClose = close;
+  // Default: hold (stay in BTC)
   return { action: 'hold' };
 }
 
+/** Read stdin line by line (split on \n only). */
 async function* stdinLines(): AsyncGenerator<string> {
   let rest = Buffer.alloc(0);
   for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
@@ -206,22 +197,18 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
+/** Main loop. */
 async function main(): Promise<void> {
   for await (const line of stdinLines()) {
     const candle = parseCandle(line);
     let decision: { action: 'hold' | 'buy' | 'sell'; pct?: number };
     if (candle) {
-      if (candle.asset === 'ETH' && lastStepTime !== null && candle.t === lastStepTime + STEP_MS) {
-        stepIndex++;
-      } else if (candle.asset === 'ETH' && lastStepTime === null) {
-        stepIndex = 0;
-      }
-      lastStepTime = candle.t;
       decision = decide(candle);
     } else {
       decision = { action: 'hold' };
     }
 
+    // Output decision
     const out = decision.pct !== undefined
       ? `{"action":"${decision.action}","pct":${decision.pct}}\n`
       : '{"action":"hold"}\n';
@@ -231,4 +218,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => { console.error(err); process.exit(1); });
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
