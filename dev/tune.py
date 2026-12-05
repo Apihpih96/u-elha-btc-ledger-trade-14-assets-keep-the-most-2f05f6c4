@@ -18,8 +18,8 @@ import synth  # noqa: E402
 from backtest import run_bot, replay  # noqa: E402
 
 BOT = os.path.join(HERE, "..", "main.py")
-RISK = ["practice", "chop", "crash", "gapcrash"]
-UPSIDE = ["up", "mixed", "vshape"]
+RISK = ["practice", "chop", "crash", "gapcrash", "chop2", "crash2", "gap2"]
+UPSIDE = ["up", "mixed", "vshape", "up2", "mixed2", "vshape2"]
 
 STEPS = {}
 
@@ -86,6 +86,9 @@ def main():
         "above_slow": [0, 10, 30],
         "need": [16, 24, 36],
         "pct_buy": [20, 40],
+        "fresh_cross": [0, 6, 8, 12, 20],
+        "kill_at": [0, 2, 3],
+        "kill_loss": [30, 50, 80],
     }
     for rounds in range(2):
         improved = False

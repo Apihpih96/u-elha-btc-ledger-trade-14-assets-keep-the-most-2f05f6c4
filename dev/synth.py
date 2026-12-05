@@ -123,6 +123,16 @@ SCENARIOS = {
     "up": up, "chop": chop, "crash": crash, "mixed": mixed, "vshape": vshape, "gapcrash": gapcrash,
 }
 
+# Multi-seed variants of the same regimes: parameters must hold across realizations, not one path.
+VARIANTS = {
+    "up2": lambda n=288: up(n, 12), "up3": lambda n=288: up(n, 13),
+    "chop2": lambda n=288: chop(n, 23), "chop3": lambda n=288: chop(n, 24),
+    "crash2": lambda n=288: crash(n, 34), "crash3": lambda n=288: crash(n, 35),
+    "gap2": lambda n=288: gapcrash(n, 67),
+    "mixed2": lambda n=288: mixed(n, 45),
+    "vshape2": lambda n=288: vshape(n, 56),
+}
+
 
 def steps_of(name):
     if name == "practice":
@@ -131,4 +141,6 @@ def steps_of(name):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from ledger import load_dataset
         return load_dataset(os.environ.get("CANDLES", "/tmp/candles-dev"))
+    if name in VARIANTS:
+        return VARIANTS[name]()
     return SCENARIOS[name]()
