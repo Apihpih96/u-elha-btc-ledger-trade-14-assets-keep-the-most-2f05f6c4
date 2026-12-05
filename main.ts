@@ -1,17 +1,17 @@
-// BTC Ledger Trading Bot v6: Strict entry, smart exits
-// Keep v1's strict entry (6 lookback, 5/6 conviction)
-// Add trailing stop to lock profits, reduce cooldown
+// BTC Ledger Trading Bot v7: Strict entry, tighter trailing stop
+// Same strict entry as v1
+// Trailing stop at 8% activated at 1.5% profit
 
 const STEP_MS = 15 * 60_000;
 const BUY_PCT = 20;
 const SELL_PCT = 100;
-const TREND_LOOKBACK = 6;     // same as v1
-const MIN_CONVICTION = 5;     // same as v1 (5/6 up-candles)
-const COOLDOWN_STEPS = 3;     // reduced from 5
-const MIN_HOLD_STEPS = 2;     // reduced from 3
-const STOP_LOSS_BPS = 1000n;  // 10% fixed stop (between v1's 12% and v5's 8%)
-const TRAILING_STOP_BPS = 1500n; // 15% trailing stop (wider)
-const TRAILING_ACTIVATION_BPS = 300n; // activate after 3% profit
+const TREND_LOOKBACK = 6;
+const MIN_CONVICTION = 5;
+const COOLDOWN_STEPS = 3;
+const MIN_HOLD_STEPS = 2;
+const STOP_LOSS_BPS = 1000n;   // 10% fixed stop
+const TRAILING_STOP_BPS = 800n;  // 8% trailing stop (tighter)
+const TRAILING_ACTIVATION_BPS = 150n; // activate after 1.5% profit
 
 const HOLD = { action: 'hold' } as const;
 
@@ -109,7 +109,6 @@ function updateTrailingStop(state: AssetState, currentPrice: bigint): void {
 function decide(candle: CandleLine, currentStep: number): object {
   const state = getState(candle.asset);
 
-  // Check if pending order filled at this candle's open
   if (state.pending !== null && candle.t === state.pending.t + STEP_MS) {
     state.held = state.pending.side === 'buy';
     if (state.held) {
@@ -129,35 +128,28 @@ function decide(candle: CandleLine, currentStep: number): object {
   }
   state.pending = null;
 
-  // Record close for trend analysis
   state.closes.push(candle.close);
   if (state.closes.length > TREND_LOOKBACK + 2) {
     state.closes.shift();
   }
 
-  // If holding, check exit conditions
   if (state.held && state.entryPrice !== null) {
-    // Update trailing stop
     updateTrailingStop(state, candle.close);
 
-    // Stop-loss: always exit if position dropped significantly (overrides min hold)
     if (checkStopLoss(state.entryPrice, candle.close)) {
       state.pending = { side: 'sell', t: candle.t };
       return { action: 'sell', pct: SELL_PCT };
     }
 
-    // Trailing stop (overrides min hold)
     if (checkTrailingStop(state, candle.close)) {
       state.pending = { side: 'sell', t: candle.t };
       return { action: 'sell', pct: SELL_PCT };
     }
 
-    // Respect minimum hold period
     if (currentStep < state.holdUntil) {
       return HOLD;
     }
 
-    // Trend reversal: confirmed downtrend
     if (isDowntrend(state.closes)) {
       state.pending = { side: 'sell', t: candle.t };
       return { action: 'sell', pct: SELL_PCT };
@@ -165,12 +157,10 @@ function decide(candle: CandleLine, currentStep: number): object {
     return HOLD;
   }
 
-  // Not holding — check entry conditions (respect cooldown)
   if (currentStep < state.cooldownUntil) {
     return HOLD;
   }
 
-  // Buy only on strong confirmed uptrend
   if (isUptrend(state.closes)) {
     state.pending = { side: 'buy', t: candle.t };
     return { action: 'buy', pct: BUY_PCT };
@@ -191,15 +181,12 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
-// Track global step index
 let globalStep = 0;
 let lastStepTime = -1;
 
 for await (const line of stdinLines()) {
   const candle = parseLine(line);
   if (candle) {
-    // Detect step boundaries: each step sends ETH, SOL, RAY in order
-    // We increment step when we see ETH (first asset in universe)
     if (candle.asset === 'ETH' && candle.t !== lastStepTime) {
       globalStep++;
       lastStepTime = candle.t;
