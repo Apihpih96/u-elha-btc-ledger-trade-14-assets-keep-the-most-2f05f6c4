@@ -1,19 +1,20 @@
-// BTC Ledger Trading Bot: Conservative trend-following with drawdown control
+// BTC Ledger Trading Bot: SMA Crossover Trend Following
 // Protocol: agent-fun/btc-ledger/v1
-// Strategy priorities per brief:
-// 1. Protocol correctness — never crash, never emit invalid answer, respect ≥20% trade size and fee
-// 2. Drawdown control — score = final BTC × (1 − worst drawdown); default to HOLD in BTC,
-//    trade only on strong signals, size at minimum unless high conviction, cut losing positions
-// 3. Modest trend capture on ETH, SOL, RAY against BTC
+// Strategy:
+// - Uses SMA(12) = 3 hours as trend filter
+// - Enters 20% on golden cross (price crosses above SMA)
+// - Exits 100% on death cross (price crosses below SMA)
+// - Immediate diversified entry at step 0 (20% each asset)
+// - Minimum hold 3 steps to avoid whipsaw
+// - Cooldown 5 steps after fill
 
 const STEP_MS = 15 * 60_000;
-const BUY_PCT = 20;           // minimum allowed — conservative sizing
-const SELL_PCT = 100;         // full exit on signal
-const TREND_LOOKBACK = 6;     // candles to confirm trend (longer = more conservative)
-const MIN_CONVICTION = 5;     // min up-candles in lookback to buy (stronger signal)
-const COOLDOWN_STEPS = 5;     // steps to wait after a fill before new trade
-const MIN_HOLD_STEPS = 3;     // minimum steps to hold before allowing exit (avoid whipsaw)
-const STOP_LOSS_BPS = 1200n;  // 12% stop-loss in basis points
+const BUY_PCT = 20;
+const SELL_PCT = 100;
+const SMA_PERIOD = 12;       // 3 hours
+const MIN_HOLD_STEPS = 3;
+const COOLDOWN_STEPS = 5;
+const IMMEDIATE_ENTRY = true;  // Enter 20% each at step 0
 
 const HOLD = { action: 'hold' } as const;
 
@@ -21,19 +22,14 @@ interface AssetState {
   held: boolean;
   entryPrice: bigint | null;
   pending: { side: 'buy' | 'sell'; t: number } | null;
-  closes: bigint[];
+  smaValues: bigint[];
+  sma: bigint | null;
+  prevPrice: bigint | null;
+  prevSma: bigint | null;
   lastFillStep: number;
   cooldownUntil: number;
-  holdUntil: number;          // step until which we must hold (min hold period)
-}
-
-interface CandleLine {
-  asset: string;
-  t: number;
-  open: bigint;
-  high: bigint;
-  low: bigint;
-  close: bigint;
+  holdUntil: number;
+  initialized: boolean;
 }
 
 const states = new Map<string, AssetState>();
@@ -41,13 +37,13 @@ const states = new Map<string, AssetState>();
 function getState(asset: string): AssetState {
   let s = states.get(asset);
   if (!s) {
-    s = { held: false, entryPrice: null, pending: null, closes: [], lastFillStep: -1, cooldownUntil: 0, holdUntil: 0 };
+    s = { held: false, entryPrice: null, pending: null, smaValues: [], sma: null, prevPrice: null, prevSma: null, lastFillStep: -1, cooldownUntil: 0, holdUntil: 0, initialized: false };
     states.set(asset, s);
   }
   return s;
 }
 
-function parseLine(line: string): CandleLine | null {
+function parseLine(line: string): { asset: string; t: number; open: bigint; high: bigint; low: bigint; close: bigint } | null {
   try {
     const c = JSON.parse(line);
     if (c === null || typeof c !== 'object' || Array.isArray(c)) return null;
@@ -61,34 +57,10 @@ function parseLine(line: string): CandleLine | null {
   }
 }
 
-function isUptrend(closes: bigint[]): boolean {
-  if (closes.length < TREND_LOOKBACK) return false;
-  const recent = closes.slice(-TREND_LOOKBACK);
-  let upCount = 0;
-  for (let i = 1; i < recent.length; i++) {
-    if (recent[i] > recent[i - 1]) upCount++;
-  }
-  return upCount >= MIN_CONVICTION;
-}
-
-function isDowntrend(closes: bigint[]): boolean {
-  if (closes.length < TREND_LOOKBACK) return false;
-  const recent = closes.slice(-TREND_LOOKBACK);
-  let downCount = 0;
-  for (let i = 1; i < recent.length; i++) {
-    if (recent[i] < recent[i - 1]) downCount++;
-  }
-  return downCount >= MIN_CONVICTION;
-}
-
-function checkStopLoss(entryPrice: bigint, currentPrice: bigint): boolean {
-  if (entryPrice === 0n) return false;
-  const dropBps = ((entryPrice - currentPrice) * 10000n) / entryPrice;
-  return dropBps > STOP_LOSS_BPS;
-}
-
-function decide(candle: CandleLine, currentStep: number): object {
+function decide(candle: ReturnType<typeof parseLine>, currentStep: number): object {
+  if (!candle) return HOLD;
   const state = getState(candle.asset);
+  const price = candle.close;
 
   // Check if pending order filled at this candle's open
   if (state.pending !== null && candle.t === state.pending.t + STEP_MS) {
@@ -106,38 +78,61 @@ function decide(candle: CandleLine, currentStep: number): object {
   }
   state.pending = null;
 
-  // Record close for trend analysis
-  state.closes.push(candle.close);
-  if (state.closes.length > TREND_LOOKBACK + 2) {
-    state.closes.shift();
+  // Update SMA
+  state.smaValues.push(price);
+  if (state.smaValues.length > SMA_PERIOD) {
+    state.smaValues.shift();
+  }
+  if (state.smaValues.length === SMA_PERIOD) {
+    state.prevSma = state.sma;
+    let sum = 0n;
+    for (const v of state.smaValues) sum += v;
+    state.sma = sum / BigInt(SMA_PERIOD);
   }
 
-  // If holding, check exit conditions
-  if (state.held && state.entryPrice !== null) {
-    // Stop-loss: always exit if position dropped significantly (overrides min hold)
-    if (checkStopLoss(state.entryPrice, candle.close)) {
-      state.pending = { side: 'sell', t: candle.t };
-      return { action: 'sell', pct: SELL_PCT };
-    }
+  // Immediate entry at step 0 (first candle for this asset)
+  if (IMMEDIATE_ENTRY && !state.initialized && !state.held && state.smaValues.length === 1) {
+    state.initialized = true;
+    state.pending = { side: 'buy', t: candle.t };
+    return { action: 'buy', pct: BUY_PCT };
+  }
+
+  // Need SMA for crossover detection
+  if (state.sma === null || state.prevSma === null || state.prevPrice === null) {
+    state.prevPrice = price;
+    return HOLD;
+  }
+
+  const sma = state.sma;
+  const prevSma = state.prevSma;
+  const prevPrice = state.prevPrice;
+  state.prevPrice = price;
+
+  // Golden cross: price was below SMA, now above
+  const goldenCross = prevPrice <= prevSma && price > sma;
+  // Death cross: price was above SMA, now below
+  const deathCross = prevPrice >= prevSma && price < sma;
+
+  if (state.held) {
     // Respect minimum hold period
     if (currentStep < state.holdUntil) {
       return HOLD;
     }
-    // Trend reversal: confirmed downtrend
-    if (isDowntrend(state.closes)) {
+    // Exit on death cross
+    if (deathCross) {
       state.pending = { side: 'sell', t: candle.t };
       return { action: 'sell', pct: SELL_PCT };
     }
     return HOLD;
   }
 
-  // Not holding — check entry conditions (respect cooldown)
+  // Not holding - check entry conditions
   if (currentStep < state.cooldownUntil) {
     return HOLD;
   }
 
-  // Buy only on strong confirmed uptrend
-  if (isUptrend(state.closes)) {
+  // Enter on golden cross
+  if (goldenCross) {
     state.pending = { side: 'buy', t: candle.t };
     return { action: 'buy', pct: BUY_PCT };
   }
