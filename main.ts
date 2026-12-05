@@ -90,30 +90,6 @@ function isNextStep(state: AssetState, t: number): boolean {
   return state.pending !== null && t === state.pending.t + STEP_MS;
 }
 
-/** Update SMA with new close price. */
-function updateSma(state: AssetState, close: bigint): void {
-  state.closes.push(close);
-  if (state.closes.length > SMA_PERIOD) {
-    state.closes.shift();
-  }
-
-  // Calculate SMA when we have enough data
-  if (state.closes.length === SMA_PERIOD) {
-    let sum = 0n;
-    for (const c of state.closes) sum += c;
-    state.sma = sum / BigInt(SMA_PERIOD);
-  }
-
-  // Track SMA for slope calculation (SLOPE_LOOKBACK periods ago)
-  if (state.closes.length > SLOPE_LOOKBACK) {
-    const idx = state.closes.length - 1 - SLOPE_LOOKBACK;
-    if (idx >= 0 && idx + SMA_PERIOD <= state.closes.length) {
-      // We need SMA from SLOPE_LOOKBACK candles ago
-      // Simpler: store SMA history
-    }
-  }
-}
-
 /** Decide action for a candle. */
 function decide(candle: Candle): { action: 'hold' | 'buy' | 'sell'; pct?: number } {
   const state = getState(candle.asset);
@@ -130,33 +106,35 @@ function decide(candle: Candle): { action: 'hold' | 'buy' | 'sell'; pct?: number
     state.pending = null;
   }
 
-  // Update SMA
+  // Update close history (need SMA_PERIOD + SLOPE_LOOKBACK for slope calculation)
+  const MAX_HISTORY = SMA_PERIOD + SLOPE_LOOKBACK;
   state.closes.push(close);
-  if (state.closes.length > SMA_PERIOD) {
+  if (state.closes.length > MAX_HISTORY) {
     state.closes.shift();
   }
 
-  // Calculate current SMA
+  // Calculate current SMA48
   let currentSma = 0n;
-  if (state.closes.length === SMA_PERIOD) {
+  if (state.closes.length >= SMA_PERIOD) {
     let sum = 0n;
-    for (const c of state.closes) sum += c;
+    for (let i = state.closes.length - SMA_PERIOD; i < state.closes.length; i++) {
+      sum += state.closes[i];
+    }
     currentSma = sum / BigInt(SMA_PERIOD);
   }
   state.sma = currentSma;
 
-  // Calculate SMA slope (current SMA vs SMA from SLOPE_LOOKBACK candles ago)
-  // We need to track SMA history for this. Simpler: track close prices and compute both SMAs.
+  // Calculate SMA slope (current SMA48 vs SMA48 from SLOPE_LOOKBACK candles ago)
   let slope = 0n;
-  if (state.closes.length >= SMA_PERIOD + SLOPE_LOOKBACK) {
-    // Current SMA (last SMA_PERIOD closes)
+  if (state.closes.length >= MAX_HISTORY) {
+    // Current SMA48 (last SMA_PERIOD closes)
     let sumNow = 0n;
     for (let i = state.closes.length - SMA_PERIOD; i < state.closes.length; i++) {
       sumNow += state.closes[i];
     }
     const smaNow = sumNow / BigInt(SMA_PERIOD);
 
-    // SMA from SLOPE_LOOKBACK candles ago
+    // SMA48 from SLOPE_LOOKBACK candles ago
     let sumThen = 0n;
     for (let i = state.closes.length - SMA_PERIOD - SLOPE_LOOKBACK; i < state.closes.length - SLOPE_LOOKBACK; i++) {
       sumThen += state.closes[i];
